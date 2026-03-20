@@ -1,0 +1,1556 @@
+---
+title: "A01452068 Proyecto final"
+output: html_document
+date: "2026-03-18"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r cars}
+summary(cars)
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+plot(pressure)
+```
+
+Note that the `echo = FALSE` parameter was added to the code chunk to prevent printing of the R code that generated the plot.
+
+
+**Paso 1.**
+
+Se importaron las series intradía de NVDA, MSFT, AAPL, JPM, XOM, CMI, UNH y SPX desde archivos Excel descargados de Refinitiv del 1 de diciembre de 2025 al 16 de marzo de 2026. Posteriormente se estandarizaron los nombres de las variables y se construyó una variable de fecha-hora a partir de la columna Local Date. Se filtraron únicamente las observaciones correspondientes al horario regular de mercado, de 09:30 a 16:00 horas. Después, las series se alinearon por timestamp y se eliminaron observaciones incompletas para asegurar comparabilidad entre activos. Finalmente, se calcularon rendimientos logarítmicos, que constituyen la variable principal para el análisis econométrico.
+
+Carga de librerías necesarias para el análisis
+
+```{r}
+library(readxl)
+library(ggplot2)
+library(ggcorrplot)
+library(lmtest)
+library(sandwich)
+library(car)
+library(forecast)
+library(tseries)
+library(rugarch)
+library(zoo)
+library(dplyr)
+library(tidyr)
+library(janitor)
+library(lubridate)
+library(plm)
+library(tidyverse)
+```
+
+Se define un vector con los nombres de los archivos de Excel que contienen la información histórica de precios para distintas empresas y el índice de mercado.
+
+```{r}
+files <- c(
+  "NVDA.xlsx",
+  "MSFT.xlsx",
+  "AAPL.xlsx",
+  "JPM.xlsx",
+  "XOM.xlsx",
+  "CMI.xlsx",
+  "UNH.xlsx",
+  "SPX.xlsx")
+```
+
+Se crea una función llamada leer_limpio() que lee el archivo de Excel, limpia los nombres de las columnas, selecciona únicamente las variables relevantes (local_date y close), convierte la fecha a formato datetime, extrae la hora de cada observación y devuelve un data frame
+
+```{r}
+leer_limpio <- function(file_path) {
+  
+  df <- read_excel(file_path) %>%
+    clean_names()
+  
+  df <- df %>%
+    select(any_of(c("local_date", "close"))) %>%
+    mutate(
+      datetime = ymd_hms(local_date),
+      hora = format(datetime, "%H:%M:%S")
+    ) %>%
+    select(datetime, hora, close)
+  
+  return(df)
+}
+```
+
+Se aplica la función de limpieza a cada uno de los archivos, generando un dataset individual por empresa e índice.
+
+```{r}
+nvda <- leer_limpio("NVDA.xlsx")
+msft <- leer_limpio("MSFT.xlsx")
+aapl <- leer_limpio("AAPL.xlsx")
+jpm  <- leer_limpio("JPM.xlsx")
+xom  <- leer_limpio("XOM.xlsx")
+cmi  <- leer_limpio("CMI.xlsx")
+unh  <- leer_limpio("UNH.xlsx")
+spx  <- leer_limpio("SPX.xlsx")
+```
+
+Función para filtrar horario de operación bursátil
+
+```{r}
+filtrar_horario <- function(df) {
+  df %>%
+    filter(hora >= "09:30:00" & hora <= "16:00:00") %>%
+    arrange(datetime) %>%
+    distinct(datetime, .keep_all = TRUE)
+}
+```
+
+
+```{r}
+nvda <- filtrar_horario(nvda)
+msft <- filtrar_horario(msft)
+aapl <- filtrar_horario(aapl)
+jpm  <- filtrar_horario(jpm)
+xom  <- filtrar_horario(xom)
+cmi  <- filtrar_horario(cmi)
+unh  <- filtrar_horario(unh)
+spx  <- filtrar_horario(spx)
+```
+
+Se cambia el nombre de la variable close en cada dataset para identificar a qué empresa pertenece, por ejemplo
+
+```{r}
+nvda <- nvda %>% rename(close_nvda = close)
+msft <- msft %>% rename(close_msft = close)
+aapl <- aapl %>% rename(close_aapl = close)
+jpm  <- jpm  %>% rename(close_jpm  = close)
+xom  <- xom  %>% rename(close_xom  = close)
+cmi  <- cmi  %>% rename(close_cmi  = close)
+unh  <- unh  %>% rename(close_unh  = close)
+spx  <- spx  %>% rename(close_spx  = close)
+```
+
+Unión de todos los datasets en una sola base
+
+```{r}
+base <- nvda %>%
+  select(datetime, close_nvda) %>%
+  full_join(msft %>% select(datetime, close_msft), by = "datetime") %>%
+  full_join(aapl %>% select(datetime, close_aapl), by = "datetime") %>%
+  full_join(jpm  %>% select(datetime, close_jpm),  by = "datetime") %>%
+  full_join(xom  %>% select(datetime, close_xom),  by = "datetime") %>%
+  full_join(cmi  %>% select(datetime, close_cmi),  by = "datetime") %>%
+  full_join(unh  %>% select(datetime, close_unh),  by = "datetime") %>%
+  full_join(spx  %>% select(datetime, close_spx),  by = "datetime") %>%
+  arrange(datetime)
+```
+
+Conteo de valores NA. 
+
+```{r}
+colSums(is.na(base))
+```
+
+Se eliminan todas las filas que tengan valores faltantes en cualquiera de las variables de precios.
+
+```{r}
+base <- base %>%
+  drop_na(close_nvda, close_msft, close_aapl, close_jpm,
+          close_xom, close_cmi, close_unh, close_spx)
+```
+
+Cálculo de retornos logarítmicos
+
+```{r}
+base <- base %>%
+  arrange(datetime) %>%
+  mutate(
+    ret_nvda = c(NA, diff(log(close_nvda))),
+    ret_msft = c(NA, diff(log(close_msft))),
+    ret_aapl = c(NA, diff(log(close_aapl))),
+    ret_jpm  = c(NA, diff(log(close_jpm))),
+    ret_xom  = c(NA, diff(log(close_xom))),
+    ret_cmi  = c(NA, diff(log(close_cmi))),
+    ret_unh  = c(NA, diff(log(close_unh))),
+    ret_spx  = c(NA, diff(log(close_spx)))
+  ) %>%
+  drop_na()
+```
+
+Se revisa la estructura, primeras observaciones y estadísticas descriptivas del dataset.
+
+```{r}
+glimpse(base)
+head(base)
+summary(base)
+```
+
+
+```{r}
+write.csv(base, "base_limpia_retornos.csv", row.names = FALSE)
+```
+
+
+**Paso 2.**
+
+Se estimaron modelos de regresión lineal simple entre los retornos de cada acción y el índice S&P 500 con el objetivo de analizar la sensibilidad de cada activo al comportamiento del mercado.
+
+
+```{r}
+modelo_nvda <- lm(ret_nvda ~ ret_spx, data = base)
+modelo_msft <- lm(ret_msft ~ ret_spx, data = base)
+modelo_aapl <- lm(ret_aapl ~ ret_spx, data = base)
+modelo_jpm  <- lm(ret_jpm  ~ ret_spx, data = base)
+modelo_xom  <- lm(ret_xom  ~ ret_spx, data = base)
+modelo_cmi  <- lm(ret_cmi  ~ ret_spx, data = base)
+modelo_unh  <- lm(ret_unh  ~ ret_spx, data = base)
+```
+
+
+```{r}
+summary(modelo_nvda)
+summary(modelo_msft)
+summary(modelo_aapl)
+summary(modelo_jpm)
+summary(modelo_xom)
+summary(modelo_cmi)
+summary(modelo_unh)
+```
+Cálculo de volatilidad
+
+```{r}
+sd(base$ret_nvda, na.rm = TRUE)
+sd(base$ret_msft, na.rm = TRUE)
+sd(base$ret_aapl, na.rm = TRUE)
+sd(base$ret_jpm,  na.rm = TRUE)
+sd(base$ret_xom,  na.rm = TRUE)
+sd(base$ret_cmi,  na.rm = TRUE)
+sd(base$ret_unh,  na.rm = TRUE)
+sd(base$ret_spx,  na.rm = TRUE)
+```
+
+
+Multicolinealidad
+
+Se mide la correlación entre cada acción y el índice.
+
+```{r}
+cor(base$ret_nvda, base$ret_spx, use = "complete.obs")
+cor(base$ret_msft, base$ret_spx, use = "complete.obs")
+cor(base$ret_aapl, base$ret_spx, use = "complete.obs")
+cor(base$ret_jpm,  base$ret_spx, use = "complete.obs")
+cor(base$ret_xom,  base$ret_spx, use = "complete.obs")
+cor(base$ret_cmi,  base$ret_spx, use = "complete.obs")
+cor(base$ret_unh,  base$ret_spx, use = "complete.obs")
+```
+
+
+```{r}
+correlaciones <- data.frame(
+  Empresa = c("NVDA", "MSFT", "AAPL", "JPM", "XOM", "CMI", "UNH"),
+  Correlacion_con_SPX = c(
+    cor(base$ret_nvda, base$ret_spx, use = "complete.obs"),
+    cor(base$ret_msft, base$ret_spx, use = "complete.obs"),
+    cor(base$ret_aapl, base$ret_spx, use = "complete.obs"),
+    cor(base$ret_jpm,  base$ret_spx, use = "complete.obs"),
+    cor(base$ret_xom,  base$ret_spx, use = "complete.obs"),
+    cor(base$ret_cmi,  base$ret_spx, use = "complete.obs"),
+    cor(base$ret_unh,  base$ret_spx, use = "complete.obs")
+  )
+)
+
+correlaciones
+```
+
+**Paso 3.**
+
+se desarrollaron modelos de regresión múltiple para evaluar la influencia simultánea de diferentes variables sobre los retornos de los activos. Asimismo, se realizaron pruebas econométricas para detectar posibles problemas en los modelos, como heterocedasticidad, autocorrelación y multicolinealidad, aplicando posteriormente correcciones apropiadas para mejorar la robustez de las estimaciones.
+
+```{r}
+modelo_multiple <- lm(
+  ret_spx ~ ret_nvda + ret_msft + ret_aapl + ret_jpm + ret_xom + ret_cmi + ret_unh,
+  data = base
+)
+
+summary(modelo_multiple)
+```
+
+Multicolinealidad 
+
+Se analiza si las variables independientes están altamente correlacionadas entre sí.
+
+```{r}
+matriz_cor <- cor(
+  base %>% 
+  select(ret_spx, ret_nvda, ret_msft, ret_aapl, ret_jpm, ret_xom, ret_cmi, ret_unh)
+)
+
+matriz_cor
+```
+
+```{r}
+ggcorrplot(matriz_cor, lab = TRUE, title = "Correlación de variables")
+```
+
+
+```{r}
+vif(modelo_multiple)
+```
+
+Heterocedasticidad
+
+Se evalúa si la varianza de los errores es constante. Si no lo es → se corrige con errores robustos (vcovHC)
+
+```{r}
+bptest(modelo_multiple)
+```
+
+
+```{r}
+coeftest(modelo_multiple, vcov = vcovHC(modelo_multiple, type = "HC1"))
+```
+
+Autocorrelación
+
+Se analiza si los errores están correlacionados en el tiempo. Corrección con Newey-West
+
+```{r}
+dwtest(modelo_multiple)
+```
+
+
+```{r}
+coeftest(modelo_multiple, vcov = NeweyWest(modelo_multiple))
+```
+
+Diagnóstico del modelo
+
+Se revisan residuos, normalidad, outliers
+
+```{r}
+par(mfrow = c(2,2))
+plot(modelo_multiple)
+par(mfrow = c(1,1))
+```
+
+
+```{r}
+summary(modelo_multiple)$coefficients
+summary(modelo_multiple)$r.squared
+summary(modelo_multiple)$adj.r.squared
+```
+
+
+**Paso 4.**
+
+Se estimaron modelos de datos panel utilizando el conjunto de empresas analizadas, lo que permitió estudiar la relación entre los retornos de las acciones y el comportamiento del mercado considerando simultáneamente múltiples emisoras y periodos de tiempo.
+
+Se carga información estructurada
+
+```{r}
+data_panel <- read_excel("Datapanel2.xlsx")
+```
+
+
+```{r}
+data_panel <- data_panel %>%
+  mutate(
+    trimestre = as.Date(trimestre, format = "%d-%m-%Y"),
+    revenue = as.numeric(revenue),
+    ebitda = as.numeric(ebitda),
+    net_debt = as.numeric(net_debt)
+  ) %>%
+  arrange(ticker, trimestre)
+```
+
+Se convierte la base en formato panel.
+
+```{r}
+panel_df <- pdata.frame(data_panel, index = c("ticker", "trimestre"))
+```
+
+
+Modelos fijos
+
+Controla características no observadas constantes en el tiempo.
+
+```{r}
+modelo_fe <- plm(
+  revenue ~ ebitda + net_debt,
+  data = panel_df,
+  model = "within"
+)
+summary(modelo_fe)
+```
+
+
+Modelo efectos aleatorios
+
+Asume que esas características son aleatorias.
+
+```{r}
+modelo_re <- plm(
+  revenue ~ ebitda + net_debt,
+  data = panel_df,
+  model = "random",
+  random.method = "amemiya"
+)
+summary(modelo_re)
+```
+
+Hausman
+
+Decide entre efectos fijos y efectos aleatorios
+
+```{r}
+phtest(modelo_fe, modelo_re)
+```
+
+Modelo Pooling
+
+Modelo sin efectos individuales.
+
+```{r}
+modelo_pool <- plm(
+  revenue ~ ebitda + net_debt,
+  data = panel_df,
+  model = "pooling"
+)
+summary(modelo_pool)
+```
+
+
+Prueba F
+
+```{r}
+pFtest(modelo_fe, modelo_pool)
+```
+
+
+Breusch-Pagan
+
+```{r}
+plmtest(modelo_pool, type = "bp")
+```
+
+Autocorrelación
+
+```{r}
+pbgtest(modelo_re)
+```
+
+
+**Paso 5.**
+
+Se selecciona la serie de retornos logarítmicos de NVIDIA (ret_nvda) como activo principal a pronosticar. Dado que la información corresponde a datos intradía en intervalos de 5 minutos dentro del horario regular de mercado (09:30–16:00), la serie se convierte a un objeto de clase ts con frecuencia 78, equivalente al número de barras observadas por sesión.
+
+Forecast NVIDIA
+
+```{r}
+ret_nvda_vec <- base$ret_nvda %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_nvda_ts <- ts(ret_nvda_vec, frequency = 78)
+
+length(ret_nvda_ts)
+frequency(ret_nvda_ts)
+
+autoplot(ret_nvda_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de NVDA",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+Antes de estimar un modelo ARIMA, es necesario verificar si la serie de retornos es estacionaria. Para ello se emplean las pruebas ADF y KPSS. La prueba ADF tiene como hipótesis nula la presencia de raíz unitaria, mientras que la prueba KPSS tiene como hipótesis nula la estacionariedad. El uso conjunto de ambas permite reforzar la conclusión sobre el comportamiento estocástico de la serie.
+
+```{r}
+adf_nvda <- adf.test(ret_nvda_vec)
+kpss_nvda <- kpss.test(ret_nvda_vec)
+
+adf_nvda
+kpss_nvda
+```
+
+
+Identificación del modelo ARIMA
+
+Una vez validada la estacionariedad, se utiliza auto.arima() para seleccionar automáticamente el modelo más adecuado para la serie, permitiendo una búsqueda exhaustiva sin aproximaciones simplificadas.
+
+```{r}
+modelo_arima_nvda <- auto.arima(
+  ret_nvda_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_nvda)
+
+coefs_arima_nvda <- data.frame(
+  Coeficiente = names(coef(modelo_arima_nvda)),
+  Estimacion  = as.numeric(coef(modelo_arima_nvda)),
+  row.names = NULL
+)
+
+coefs_arima_nvda
+```
+
+Diagnóstico de residuos
+
+Después de estimar el modelo ARIMA, se verifica si los residuos se comportan como ruido blanco. Esto se evalúa mediante checkresiduals() y la prueba de Ljung-Box.
+
+```{r}
+checkresiduals(modelo_arima_nvda)
+
+ljung_box_nvda <- Box.test(
+  residuals(modelo_arima_nvda),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_nvda))
+)
+
+ljung_box_nvda
+
+residuos_arima_nvda <- residuals(modelo_arima_nvda)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_nvda),
+    Residuo = as.numeric(residuos_arima_nvda)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - NVDA",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+Con el modelo ARIMA seleccionado, se genera un pronóstico para las próximas 78 observaciones, equivalentes a una sesión completa de mercado.
+
+```{r}
+forecast_arima_nvda <- forecast(modelo_arima_nvda, h = 78)
+
+forecast_arima_nvda
+
+autoplot(forecast_arima_nvda) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - NVDA",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_nvda <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_nvda$mean),
+  LI_80 = as.numeric(forecast_arima_nvda$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_nvda$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_nvda$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_nvda$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_nvda,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para NVDA"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+Dado que en el análisis previo se detectó heterocedasticidad, se estima un modelo GARCH(1,1) con el fin de modelar la volatilidad condicional. En la ecuación de la media se incorporan los órdenes ARMA obtenidos del modelo ARIMA.
+
+```{r}
+orden_arima_nvda <- arimaorder(modelo_arima_nvda)
+p_nvda <- orden_arima_nvda[1]
+d_nvda <- orden_arima_nvda[2]
+q_nvda <- orden_arima_nvda[3]
+
+orden_arima_nvda
+
+spec_garch_nvda <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_nvda, q_nvda),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_nvda <- ugarchfit(
+  spec = spec_garch_nvda,
+  data = ret_nvda_vec
+)
+
+show(modelo_garch_nvda)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+Posteriormente se realiza un pronóstico de volatilidad condicional para los siguientes 78 periodos, con el propósito de evaluar el nivel esperado de riesgo intradía durante la siguiente sesión.
+
+```{r}
+forecast_garch_nvda <- ugarchforecast(
+  modelo_garch_nvda,
+  n.ahead = 78
+)
+
+sigma_forecast_nvda <- as.numeric(sigma(forecast_garch_nvda))
+
+tabla_sigma_nvda <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_nvda
+)
+
+head(tabla_sigma_nvda)
+
+ggplot(tabla_sigma_nvda, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – NVDA",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+Forecast MSFT
+
+```{r}
+ret_msft_vec <- base$ret_msft %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_msft_ts <- ts(ret_msft_vec, frequency = 78)
+
+length(ret_msft_ts)
+frequency(ret_msft_ts)
+
+autoplot(ret_msft_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de msft",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+```{r}
+adf_msft <- adf.test(ret_msft_vec)
+kpss_msft <- kpss.test(ret_msft_vec)
+
+adf_msft
+kpss_msft
+```
+
+
+Identificación del modelo ARIMA
+
+```{r}
+modelo_arima_msft <- auto.arima(
+  ret_msft_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_msft)
+
+coefs_arima_msft <- data.frame(
+  Coeficiente = names(coef(modelo_arima_msft)),
+  Estimacion  = as.numeric(coef(modelo_arima_msft)),
+  row.names = NULL
+)
+
+coefs_arima_msft
+```
+
+Diagnóstico de residuos
+
+```{r}
+checkresiduals(modelo_arima_msft)
+
+ljung_box_msft <- Box.test(
+  residuals(modelo_arima_msft),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_msft))
+)
+
+ljung_box_msft
+
+residuos_arima_msft <- residuals(modelo_arima_msft)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_msft),
+    Residuo = as.numeric(residuos_arima_msft)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - msft",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+```{r}
+forecast_arima_msft <- forecast(modelo_arima_msft, h = 78)
+
+forecast_arima_msft
+
+autoplot(forecast_arima_msft) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - msft",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_msft <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_msft$mean),
+  LI_80 = as.numeric(forecast_arima_msft$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_msft$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_msft$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_msft$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_msft,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para msft"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+```{r}
+orden_arima_msft <- arimaorder(modelo_arima_msft)
+p_msft <- orden_arima_msft[1]
+d_msft <- orden_arima_msft[2]
+q_msft <- orden_arima_msft[3]
+
+orden_arima_msft
+
+spec_garch_msft <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_msft, q_msft),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_msft <- ugarchfit(
+  spec = spec_garch_msft,
+  data = ret_msft_vec
+)
+
+show(modelo_garch_msft)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+```{r}
+forecast_garch_msft <- ugarchforecast(
+  modelo_garch_msft,
+  n.ahead = 78
+)
+
+sigma_forecast_msft <- as.numeric(sigma(forecast_garch_msft))
+
+tabla_sigma_msft <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_msft
+)
+
+head(tabla_sigma_msft)
+
+ggplot(tabla_sigma_msft, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – msft",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+Forecast aapl
+
+```{r}
+ret_aapl_vec <- base$ret_aapl %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_aapl_ts <- ts(ret_aapl_vec, frequency = 78)
+
+length(ret_aapl_ts)
+frequency(ret_aapl_ts)
+
+autoplot(ret_aapl_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de aapl",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+```{r}
+adf_aapl <- adf.test(ret_aapl_vec)
+kpss_aapl <- kpss.test(ret_aapl_vec)
+
+adf_aapl
+kpss_aapl
+```
+
+
+Identificación del modelo ARIMA
+
+```{r}
+modelo_arima_aapl <- auto.arima(
+  ret_aapl_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_aapl)
+
+coefs_arima_aapl <- data.frame(
+  Coeficiente = names(coef(modelo_arima_aapl)),
+  Estimacion  = as.numeric(coef(modelo_arima_aapl)),
+  row.names = NULL
+)
+
+coefs_arima_aapl
+```
+
+Diagnóstico de residuos
+
+```{r}
+checkresiduals(modelo_arima_aapl)
+
+ljung_box_aapl <- Box.test(
+  residuals(modelo_arima_aapl),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_aapl))
+)
+
+ljung_box_aapl
+
+residuos_arima_aapl <- residuals(modelo_arima_aapl)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_aapl),
+    Residuo = as.numeric(residuos_arima_aapl)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - aapl",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+```{r}
+forecast_arima_aapl <- forecast(modelo_arima_aapl, h = 78)
+
+forecast_arima_aapl
+
+autoplot(forecast_arima_aapl) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - aapl",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_aapl <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_aapl$mean),
+  LI_80 = as.numeric(forecast_arima_aapl$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_aapl$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_aapl$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_aapl$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_aapl,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para aapl"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+```{r}
+orden_arima_aapl <- arimaorder(modelo_arima_aapl)
+p_aapl <- orden_arima_aapl[1]
+d_aapl <- orden_arima_aapl[2]
+q_aapl <- orden_arima_aapl[3]
+
+orden_arima_aapl
+
+spec_garch_aapl <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_aapl, q_aapl),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_aapl <- ugarchfit(
+  spec = spec_garch_aapl,
+  data = ret_aapl_vec
+)
+
+show(modelo_garch_aapl)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+```{r}
+forecast_garch_aapl <- ugarchforecast(
+  modelo_garch_aapl,
+  n.ahead = 78
+)
+
+sigma_forecast_aapl <- as.numeric(sigma(forecast_garch_aapl))
+
+tabla_sigma_aapl <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_aapl
+)
+
+head(tabla_sigma_aapl)
+
+ggplot(tabla_sigma_aapl, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – aapl",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+
+Forecast xom
+
+```{r}
+ret_xom_vec <- base$ret_xom %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_xom_ts <- ts(ret_xom_vec, frequency = 78)
+
+length(ret_xom_ts)
+frequency(ret_xom_ts)
+
+autoplot(ret_xom_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de xom",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+```{r}
+adf_xom <- adf.test(ret_xom_vec)
+kpss_xom <- kpss.test(ret_xom_vec)
+
+adf_xom
+kpss_xom
+```
+
+
+Identificación del modelo ARIMA
+
+```{r}
+modelo_arima_xom <- auto.arima(
+  ret_xom_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_xom)
+
+coefs_arima_xom <- data.frame(
+  Coeficiente = names(coef(modelo_arima_xom)),
+  Estimacion  = as.numeric(coef(modelo_arima_xom)),
+  row.names = NULL
+)
+
+coefs_arima_xom
+```
+
+Diagnóstico de residuos
+
+```{r}
+checkresiduals(modelo_arima_xom)
+
+ljung_box_xom <- Box.test(
+  residuals(modelo_arima_xom),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_xom))
+)
+
+ljung_box_xom
+
+residuos_arima_xom <- residuals(modelo_arima_xom)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_xom),
+    Residuo = as.numeric(residuos_arima_xom)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - xom",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+```{r}
+forecast_arima_xom <- forecast(modelo_arima_xom, h = 78)
+
+forecast_arima_xom
+
+autoplot(forecast_arima_xom) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - xom",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_xom <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_xom$mean),
+  LI_80 = as.numeric(forecast_arima_xom$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_xom$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_xom$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_xom$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_xom,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para xom"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+```{r}
+orden_arima_xom <- arimaorder(modelo_arima_xom)
+p_xom <- orden_arima_xom[1]
+d_xom <- orden_arima_xom[2]
+q_xom <- orden_arima_xom[3]
+
+orden_arima_xom
+
+spec_garch_xom <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_xom, q_xom),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_xom <- ugarchfit(
+  spec = spec_garch_xom,
+  data = ret_xom_vec
+)
+
+show(modelo_garch_xom)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+```{r}
+forecast_garch_xom <- ugarchforecast(
+  modelo_garch_xom,
+  n.ahead = 78
+)
+
+sigma_forecast_xom <- as.numeric(sigma(forecast_garch_xom))
+
+tabla_sigma_xom <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_xom
+)
+
+head(tabla_sigma_xom)
+
+ggplot(tabla_sigma_xom, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – xom",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+
+Forecast cmi
+
+```{r}
+ret_cmi_vec <- base$ret_cmi %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_cmi_ts <- ts(ret_cmi_vec, frequency = 78)
+
+length(ret_cmi_ts)
+frequency(ret_cmi_ts)
+
+autoplot(ret_cmi_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de cmi",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+```{r}
+adf_cmi <- adf.test(ret_cmi_vec)
+kpss_cmi <- kpss.test(ret_cmi_vec)
+
+adf_cmi
+kpss_cmi
+```
+
+
+Identificación del modelo ARIMA
+
+```{r}
+modelo_arima_cmi <- auto.arima(
+  ret_cmi_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_cmi)
+
+coefs_arima_cmi <- data.frame(
+  Coeficiente = names(coef(modelo_arima_cmi)),
+  Estimacion  = as.numeric(coef(modelo_arima_cmi)),
+  row.names = NULL
+)
+
+coefs_arima_cmi
+```
+
+Diagnóstico de residuos
+
+```{r}
+checkresiduals(modelo_arima_cmi)
+
+ljung_box_cmi <- Box.test(
+  residuals(modelo_arima_cmi),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_cmi))
+)
+
+ljung_box_cmi
+
+residuos_arima_cmi <- residuals(modelo_arima_cmi)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_cmi),
+    Residuo = as.numeric(residuos_arima_cmi)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - cmi",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+```{r}
+forecast_arima_cmi <- forecast(modelo_arima_cmi, h = 78)
+
+forecast_arima_cmi
+
+autoplot(forecast_arima_cmi) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - cmi",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_cmi <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_cmi$mean),
+  LI_80 = as.numeric(forecast_arima_cmi$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_cmi$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_cmi$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_cmi$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_cmi,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para cmi"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+```{r}
+orden_arima_cmi <- arimaorder(modelo_arima_cmi)
+p_cmi <- orden_arima_cmi[1]
+d_cmi <- orden_arima_cmi[2]
+q_cmi <- orden_arima_cmi[3]
+
+orden_arima_cmi
+
+spec_garch_cmi <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_cmi, q_cmi),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_cmi <- ugarchfit(
+  spec = spec_garch_cmi,
+  data = ret_cmi_vec
+)
+
+show(modelo_garch_cmi)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+```{r}
+forecast_garch_cmi <- ugarchforecast(
+  modelo_garch_cmi,
+  n.ahead = 78
+)
+
+sigma_forecast_cmi <- as.numeric(sigma(forecast_garch_cmi))
+
+tabla_sigma_cmi <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_cmi
+)
+
+head(tabla_sigma_cmi)
+
+ggplot(tabla_sigma_cmi, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – cmi",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+
+Forecast unh
+
+```{r}
+ret_unh_vec <- base$ret_unh %>%
+  na.omit() %>%
+  as.numeric()
+
+ret_unh_ts <- ts(ret_unh_vec, frequency = 78)
+
+length(ret_unh_ts)
+frequency(ret_unh_ts)
+
+autoplot(ret_unh_ts) +
+  labs(
+    title = "Serie de Retornos Intradía de unh",
+    x = "Observación",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+```
+
+
+Prueba de estacionariedad
+
+```{r}
+adf_unh <- adf.test(ret_unh_vec)
+kpss_unh <- kpss.test(ret_unh_vec)
+
+adf_unh
+kpss_unh
+```
+
+
+Identificación del modelo ARIMA
+
+```{r}
+modelo_arima_unh <- auto.arima(
+  ret_unh_ts,
+  stepwise = FALSE,
+  approximation = FALSE,
+  seasonal = FALSE
+)
+
+summary(modelo_arima_unh)
+
+coefs_arima_unh <- data.frame(
+  Coeficiente = names(coef(modelo_arima_unh)),
+  Estimacion  = as.numeric(coef(modelo_arima_unh)),
+  row.names = NULL
+)
+
+coefs_arima_unh
+```
+
+Diagnóstico de residuos
+
+```{r}
+checkresiduals(modelo_arima_unh)
+
+ljung_box_unh <- Box.test(
+  residuals(modelo_arima_unh),
+  lag = 20,
+  type = "Ljung-Box",
+  fitdf = length(coef(modelo_arima_unh))
+)
+
+ljung_box_unh
+
+residuos_arima_unh <- residuals(modelo_arima_unh)
+
+ggplot(
+  data.frame(
+    Periodo = seq_along(residuos_arima_unh),
+    Residuo = as.numeric(residuos_arima_unh)
+  ),
+  aes(x = Periodo, y = Residuo)
+) +
+  geom_line() +
+  labs(
+    title = "Residuos del Modelo ARIMA - unh",
+    x = "Observación",
+    y = "Residuo"
+  ) +
+  theme_minimal()
+```
+
+
+Pronóstico ARIMA de una sesión completa (78 barras de 5 minutos)
+
+```{r}
+forecast_arima_unh <- forecast(modelo_arima_unh, h = 78)
+
+forecast_arima_unh
+
+autoplot(forecast_arima_unh) +
+  labs(
+    title = "Pronóstico ARIMA de Retornos Intradía - unh",
+    x = "Periodo",
+    y = "Retorno logarítmico"
+  ) +
+  theme_minimal()
+# Tabla de valores pronosticados
+
+tabla_forecast_unh <- data.frame(
+  Periodo = 1:78,
+  Pronostico = as.numeric(forecast_arima_unh$mean),
+  LI_80 = as.numeric(forecast_arima_unh$lower[,1]),
+  LS_80 = as.numeric(forecast_arima_unh$upper[,1]),
+  LI_95 = as.numeric(forecast_arima_unh$lower[,2]),
+  LS_95 = as.numeric(forecast_arima_unh$upper[,2])
+)
+
+knitr::kable(
+  tabla_forecast_unh,
+  digits = 6,
+  caption = "Pronóstico ARIMA de 78 periodos para unh"
+)
+```
+
+Modelo GARCH(1,1) para volatilidad
+
+Extracción de órdenes ARIMA para usarlos en la media del GARCH
+
+```{r}
+orden_arima_unh <- arimaorder(modelo_arima_unh)
+p_unh <- orden_arima_unh[1]
+d_unh <- orden_arima_unh[2]
+q_unh <- orden_arima_unh[3]
+
+orden_arima_unh
+
+spec_garch_unh <- ugarchspec(
+  variance.model = list(
+    model = "sGARCH",
+    garchOrder = c(1, 1)
+  ),
+  mean.model = list(
+    armaOrder = c(p_unh, q_unh),
+    include.mean = TRUE
+  ),
+  distribution.model = "norm"
+)
+
+modelo_garch_unh <- ugarchfit(
+  spec = spec_garch_unh,
+  data = ret_unh_vec
+)
+
+show(modelo_garch_unh)
+
+```
+
+
+Pronóstico de volatilidad GARCH
+
+```{r}
+forecast_garch_unh <- ugarchforecast(
+  modelo_garch_unh,
+  n.ahead = 78
+)
+
+sigma_forecast_unh <- as.numeric(sigma(forecast_garch_unh))
+
+tabla_sigma_unh <- data.frame(
+  Periodo = 1:78,
+  Sigma = sigma_forecast_unh
+)
+
+head(tabla_sigma_unh)
+
+ggplot(tabla_sigma_unh, aes(x = Periodo, y = Sigma)) +
+  geom_line() +
+  labs(
+    title = "Pronóstico de Volatilidad Condicional – unh",
+    x = "Periodo",
+    y = "Volatilidad (sigma)"
+  ) +
+  theme_minimal()
+```
+
+
+
+
+
+
+
+
+
